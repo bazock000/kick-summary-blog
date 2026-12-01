@@ -6,6 +6,10 @@
 # GitHub web UI instead: repo -> Add file -> Create new file ->
 # .github/workflows/summarize.yml -> paste this file -> Commit.
 #
+# Chunk notes (notes/<stream>.json) are saved incrementally by the script
+# and committed even when the run fails, so a re-run for the same URL
+# reuses finished chunks instead of analysing them again.
+#
 # Free-tier note: GitHub's free plan allows 2,000 Actions minutes/month
 # and a 6-hour (360 min) limit per job. A ~10h stream usually takes well
 # under that in practice (audio-only download + 30-min chunks), but a very
@@ -75,14 +79,15 @@ jobs:
             --model "${{ inputs.model }}" \
             --chunk-model "${{ inputs.chunk_model }}"
 
-      - name: Commit generated article
+      - name: Commit generated article and chunk notes
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add articles/
+          git add articles/ notes/
           if git diff --cached --quiet; then
-            echo "No new article to commit."
+            echo "Nothing to commit."
           else
-            git commit -m "Add summarized article for ${{ inputs.kick_url }} ($(date -u +%Y-%m-%d))"
+            git commit -m "Save article / chunk notes for ${{ inputs.kick_url }} ($(date -u +%Y-%m-%d))"
             git push
           fi
