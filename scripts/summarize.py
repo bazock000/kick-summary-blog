@@ -159,6 +159,20 @@ def fetch_metadata(kick_url):
     return meta
 
 
+def fmt_duration(total_seconds):
+    """Seconds -> '約29時間5分' style duration for prompts."""
+    if not total_seconds:
+        return ""
+    total = int(total_seconds)
+    h, rem = divmod(total, 3600)
+    m = rem // 60
+    if h:
+        return "約%d時間%d分" % (h, m)
+    if m:
+        return "約%d分" % m
+    return "約%d秒" % total
+
+
 def metadata_context(meta):
     """Short context block prepended to every Gemini prompt."""
     lines = [
@@ -168,6 +182,9 @@ def metadata_context(meta):
         "- カテゴリ/ゲーム: " + (meta.get("game") or "不明"),
         "- 配信日: " + (meta.get("upload_date") or "不明"),
     ]
+    duration = fmt_duration(meta.get("duration"))
+    if duration:
+        lines.append("- 配信時間: " + duration)
     return "\n".join(lines) + "\n"
 
 
@@ -337,6 +354,25 @@ def split_chunks(full_mp3, duration, workdir, silences):
 # Step 3 - Gemini (Developer API via google-genai)
 # ---------------------------------------------------------------------------
 
+TIMESTAMP_RE = re.compile(r"(\d{1,3}):([0-5]\d):([0-5]\d)")
+
+
+def validate_note_timestamps(note, chunk):
+    """Return the list of HH:MM:SS strings in `note` that fall outside
+    this chunk's [start, end] range (with a 60 s tolerance for rounding).
+
+    Chunk notes must use absolute stream timestamps; a model that writes
+    chunk-relative times (e.g. 00:30:00 inside a 28:30:00 chunk) is
+    caught here so the caller can ask for a fix.
+    """
+    bad = []
+    for h, m, s in TIMESTAMP_RE.findall(note or ""):
+        total = int(h) * 3600 + int(m) * 60 + int(s)
+        if total < chunk["start"] - 60 or total > chunk["end"] + 60:
+            bad.append("%s:%s:%s" % (h, m, s))
+    return bad
+
+
 class GeminiClient:
     """Thin wrapper: model + fallback, retries, file upload/delete."""
 
@@ -430,9 +466,16 @@ class GeminiClient:
             metadata_context(meta)
             + "あなたは配信の音声を聞いて内容を記録するアナリストです。\n"
             + "この音声は配信開始から " + chunk["start_hms"] + "〜"
-            + chunk["end_hms"] + " の30分間です。タイムスタンプは配信開始からの"
-            + "経過時間（HH:MM:SS）で、この区間の開始時刻 "
-            + chunk["start_hms"] + " を基準に正確に付けてください。\n"
+            + chunk["end_hms"] + " の30分間です。\n"
+            + "【タイムスタンプの決まり - 必ず守ること】\n"
+            + "タイムスタンプは配信開始からの絶対時刻（HH:MM:SS）で書くこと。"
+            + "区間の開始時刻 " + chunk["start_hms"] + " に、区間内の経過時間"
+            + "を足したものがタイムスタンプになる。\n"
+            + "例: この区間の開始から5分後の出来事は、"
+            + fmt_hms(chunk["start"] + 300) + " と書く。"
+            + "00:05:00 のような区間内の相対時刻は絶対に書かないこと。\n"
+            + "すべてのタイムスタンプは " + chunk["start_hms"] + "〜"
+            + chunk["end_hms"] + " の範囲内に入ること。\n"
             + "音量の目安: 平均 " + str(chunk["mean_volume"]) + " dB、最大 "
             + str(chunk["max_volume"]) + " dB。"
             + "声が大きくなっている盛り上がりの場面は見逃さず拾ってください。\n"
@@ -443,9 +486,47 @@ class GeminiClient:
         )
         uploaded = self.upload_chunk_file(chunk)
         try:
-            return self.generate([uploaded, prompt],
+            note = self.generate([uploaded, prompt],
                                  task="chunk %d analysis" % chunk["index"],
                                  model=self.chunk_model)
+            bad = validate_note_timestamps(note, chunk)
+            if bad:
+                log.warning("Chunk %d: note has out-of-range timestamps %s; "
+                            "asking the model to fix them once.",
+                            chunk["index"], bad)
+                fix_prompt = (
+                    metadata_context(meta)
+                    + "以下のメモは配信開始から " + chunk["start_hms"]
+                    + "〜" + chunk["end_hms"] + " の区間のものです。"
+                    + "しかしタイムスタンプ " + ", ".join(bad)
+                    + " がこの範囲の外にあります。"
+                    + "これは区間内の相対時刻を書いてしまった間違いです。\n"
+                    + "区間の開始時刻 " + chunk["start_hms"]
+                    + " に区間内の経過時間を足した絶対時刻に直し、"
+                    + "すべてのタイムスタンプが " + chunk["start_hms"]
+                    + "〜" + chunk["end_hms"]
+                    + " の範囲内に入るよう、メモ全体を書き直してください。"
+                    + "出来事の内容は変えず、タイムスタンプだけを直すこと。\n\n"
+                    + "[メモ]\n" + note
+                )
+                try:
+                    fixed = self.generate([uploaded, fix_prompt],
+                                          task="chunk %d timestamp fix"
+                                          % chunk["index"],
+                                          model=self.chunk_model)
+                    if not validate_note_timestamps(fixed, chunk):
+                        note = fixed
+                        log.info("Chunk %d: timestamps fixed.",
+                                 chunk["index"])
+                    else:
+                        log.warning("Chunk %d: fix attempt still has "
+                                    "out-of-range timestamps; keeping the "
+                                    "original note.", chunk["index"])
+                except Exception as exc:
+                    log.warning("Chunk %d: timestamp fix failed (%s); "
+                                "keeping the original note.",
+                                chunk["index"], exc)
+            return note
         finally:
             try:
                 self.client.files.delete(name=uploaded.name)
@@ -495,9 +576,12 @@ def make_outline(client, meta, notes):
         + "[分析メモ]\n" + "\n\n".join(notes) + "\n\n"
         + "出力は日本語で、以下の形式でお願いします。\n"
         + "1. 記事タイトル（1つ、魅力的で内容を表すもの）\n"
-        + "2. 見どころ3選（各1〜2行、タイムスタンプ付き）\n"
+        + "2. 見どころ3選（各1〜2行。各項目の先頭に必ず HH:MM:SS の"
+        + "タイムスタンプを付けること）\n"
         + "3. 見出し構成（アウトライン、見出しのみの箇条書き）\n"
-        + "メモにない出来事をでっち上げないでください。"
+        + "タイムラインや見どころのタイムスタンプは、配信開始からの絶対時刻"
+        + "で、時系列順（単調増加）に並べること。配信時間の範囲外の時刻は"
+        + "使わないこと。メモにない出来事をでっち上げないでください。"
     )
     return client.generate(prompt, task="outline (構成作家)",
                              model=client.model)
@@ -512,11 +596,17 @@ def write_article(client, meta, notes, outline):
         + "[構成案]\n" + outline + "\n\n"
         + "[分析メモ]\n" + "\n\n".join(notes) + "\n\n"
         + "記事の要件:\n"
-        + "- 冒頭に導入文を置くこと。\n"
+        + "- 冒頭の導入文で配信時間（配信情報にある時間）を明記すること。\n"
+        + "  導入文で自分自身（編集者・AIなど）について語らないこと。\n"
         + "- 「本日のタイムライン」として、HH:MM:SS 形式のタイムスタンプ付き"
-        + "  目次（表または箇条書き）を入れること。\n"
-        + "- 見どころ3選のセクションを入れること。\n"
-        + "- 印象的な発言があれば引用として入れること（メモにあるものだけ）。\n"
+        + "  目次（表または箇条書き）を入れること。タイムラインは配信全体を"
+        + "  カバーし、時系列順（単調増加）に並べること。出来事のあった区間は"
+        + "  できるだけ拾い、各時間帯の主な出来事が抜けないようにすること。\n"
+        + "  配信時間の範囲外の時刻は使わないこと。\n"
+        + "- 見どころ3選のセクションを入れること。各項目の先頭に必ず"
+        + "  HH:MM:SS のタイムスタンプを付けること。\n"
+        + "- メモに印象的な発言がある場合は、必ず引用として入れること"
+        + "  （メモにあるものだけ。ない場合は無理に入れないこと）。\n"
         + "- 最後にまとめを入れること。\n"
         + "- 全体を読みやすい日本語の Markdown にすること。"
         + "メモにない出来事をでっち上げないでください。"
