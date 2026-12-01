@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""Summarize a Kick long live-stream archive into a Japanese blog article.
+
+Pipeline (runs in GitHub Actions; heavy work stays out of Muse):
+  1. Metadata: yt-dlp --dump-json (no download).
+  2. Audio: yt-dlp best audio -> ffmpeg mono 32kbps MP3 -> 30-min chunks.
+     ffmpeg silencedetect / volumedetect finds silent gaps and loud peaks.
+  3. Analysis: each chunk uploaded to the Gemini Files API, analysed in
+     Japanese (timestamped event list).
+  4. Two-stage writing: "構成作家" (outline) then "編集者" (full article).
+
+Provider design (switchable for a later Vertex AI migration):
+  - SUMMARIZE_PROVIDER: "gemini_api" (default) or "vertex" (not implemented).
+  - GEMINI_API_KEY: Google AI Studio key, from GitHub Secrets.
+  - GEMINI_MODEL: writing model for outline + article,
+    default "gemini-3.8-flash" (free tier: about 20 requests/day).
+  - GEMINI_CHUNK_MODEL: chunk-analysis model,
+    default "gemini-3.5-flash-lite" (free tier: about 500 requests/day).
+    A 10h stream needs about 20 chunk calls + 2 writing calls, so chunk
+    calls use Flash-Lite and only the 2 writing calls use 3.8 Flash.
+  - GEMINI_FALLBACK_MODEL: default "gemini-3.5-flash-lite".
+
+Usage:
+  python scripts/summarize.py --kick-url <URL> [--output-dir articles]
+                               [--model gemini-3.8-flash]
+                               [--chunk-model gemini-3.5-flash-lite]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+PROVIDER = os.environ.get("SUMMARIZE_PROVIDER", "gemini_api").strip().lower()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+PRIMARY_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
+CHUNK_MODEL = os.environ.get(
+    "GEMINI_CHUNK_MODEL", "gemini-3.5-flash-lite"
+).strip()
+FALLBACK_MODEL = os.environ.get(
+    "GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite"
+).strip()
+
+CHUNK_SECONDS = 30 * 60
+SILENCE_NOISE_DB = -35
+SILENCE_MIN_SECONDS = 5.0
+SKIP_IF_SILENT_SECONDS = 1500
+MAX_RETRIES = 3
+RETRY_BASE_SECONDS = 10.0
+
+JST = ZoneInfo("Asia/Tokyo")
+log = logging.getLogger("summarize")
+
+
+def fmt_hms(total_seconds: float) -> str:
+    """Seconds since stream start -> HH:MM:SS."""
+    total = max(0, int(total_seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def run_cmd(cmd, *, check=True, capture=True):
+    """Run a subprocess, logging the command (never any secret)."""
+    log.debug("run: %s", " ".join(cmd))
+    result = subprocess.run(cmd, capture_output=capture, text=True, check=False)
+    if check and result.returncode != 0:
+        raise RuntimeError(
+            "command failed (%s): %s\n%s"
+            % (result.returncode, " ".join(cmd), (result.stderr or "")[-2000:])
+        )
+    return result
+
+
+def which_or_fallback(tool, module):
+    """Prefer a binary on PATH, else `python -m <module>`."""
+    path = shutil.which(tool)
+    if path:
+        return [path]
+    return [sys.executable, "-m", module]
+
+
+# ---------------------------------------------------------------------------
+# Step 1 - metadata via yt-dlp --dump-json (no download)
+# ---------------------------------------------------------------------------
+
+def fetch_metadata(kick_url):
+    """Return title / streamer / game / date info; missing fields tolerated."""
+    log.info("Fetching metadata (yt-dlp --dump-json, no download)...")
+    yt_dlp = which_or_fallback("yt-dlp", "yt_dlp")
+    result = run_cmd(
+        yt_dlp + ["--dump-json", "--no-download", "--no-playlist", kick_url],
+        check=True,
+    )
+    first_line = next(
+        (ln for ln in result.stdout.splitlines() if ln.strip()), ""
+    )
+    try:
+        info = json.loads(first_line) if first_line else {}
+    except json.JSONDecodeError:
+        log.warning("Could not parse yt-dlp metadata JSON; continuing.")
+        info = {}
+    categories = info.get("categories") or []
+    meta = {
+        "title": info.get("title") or "",
+        "uploader": info.get("uploader") or info.get("channel") or "",
+        "uploader_id": info.get("uploader_id") or "",
+        "game": categories[0] if categories else (info.get("game") or ""),
+        "categories": categories,
+        "upload_date": info.get("upload_date") or "",
+        "timestamp": info.get("timestamp"),
+        "duration": info.get("duration"),
+        "webpage_url": info.get("webpage_url") or kick_url,
+        "video_id": str(info.get("id") or ""),
+    }
+    log.info("Metadata: title=%r streamer=%r game=%r date=%s duration=%s",
+             meta["title"], meta["uploader"], meta["game"],
+             meta["upload_date"], meta["duration"])
+    return meta
+
+
+def metadata_context(meta):
+    """Short context block prepended to every Gemini prompt."""
+    lines = [
+        "[配信情報] 固有名詞の参考にすること。別の名前にしないこと。",
+        "- 配信タイトル: " + (meta.get("title") or "不明"),
+        "- 配信者: " + (meta.get("uploader") or "不明"),
+        "- カテゴリ/ゲーム: " + (meta.get("game") or "不明"),
+        "- 配信日: " + (meta.get("upload_date") or "不明"),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Step 2 - audio: download, convert, silence / volume analysis, chunking
+# ---------------------------------------------------------------------------
+
+def download_and_convert(kick_url, workdir):
+    """Download best audio only and convert to mono 32kbps MP3."""
+    log.info("Downloading best audio only (yt-dlp)...")
+    yt_dlp = which_or_fallback("yt-dlp", "yt_dlp")
+    raw_pattern = workdir / "audio.%(ext)s"
+    run_cmd(
+        yt_dlp + ["-f", "bestaudio/best", "--no-playlist", "--no-warnings",
+                  "-o", str(raw_pattern), kick_url],
+        check=True,
+    )
+    mp3_path = workdir / "audio.mp3"
+    if mp3_path.exists():
+        raw = mp3_path
+    else:
+        raw_files = [p for p in workdir.glob("audio.*")
+                     if p.suffix.lower() != ".mp3"]
+        if not raw_files:
+            raise RuntimeError("yt-dlp download produced no audio file.")
+        raw = raw_files[0]
+    ffmpeg = which_or_fallback("ffmpeg", "ffmpeg")
+    full_mp3 = workdir / "full.mp3"
+    log.info("Converting to mono 32kbps MP3 with ffmpeg...")
+    run_cmd(
+        ffmpeg + ["-y", "-i", str(raw), "-vn", "-ac", "1", "-b:a", "32k",
+                  str(full_mp3)],
+        check=True,
+    )
+    raw.unlink(missing_ok=True)
+    if not full_mp3.exists() or full_mp3.stat().st_size == 0:
+        raise RuntimeError("ffmpeg conversion produced no audio.")
+    return full_mp3
+
+
+def probe_duration(path):
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        log.warning("ffprobe not found; duration unknown.")
+        return 0.0
+    result = run_cmd(
+        [ffprobe, "-v", "error", "-show_entries", "format=duration",
+         "-of", "json", str(path)],
+        check=False,
+    )
+    try:
+        return float(json.loads(result.stdout)["format"]["duration"])
+    except (KeyError, ValueError, json.JSONDecodeError):
+        return 0.0
+
+
+def find_silences(path):
+    """Return [(silence_start, silence_end), ...] via ffmpeg silencedetect."""
+    ffmpeg = which_or_fallback("ffmpeg", "ffmpeg")
+    result = run_cmd(
+        ffmpeg + ["-i", str(path), "-af",
+                  "silencedetect=noise=%sdB:d=%s" % (SILENCE_NOISE_DB,
+                                                     SILENCE_MIN_SECONDS),
+                  "-f", "null", "-"],
+        check=False,
+    )
+    text = result.stderr or ""
+    starts = [float(x) for x in re.findall(r"silence_start:\s*([0-9.]+)", text)]
+    ends = [float(x) for x in re.findall(r"silence_end:\s*([0-9.]+)", text)]
+    silences = list(zip(starts, ends))
+    total_silence = sum(e - s for s, e in silences)
+    log.info("Silence detection: %d silent segments, %.0f s total",
+             len(silences), total_silence)
+    return silences
+
+
+def chunk_volume(path):
+    """Mean / max volume (dB) of one chunk via volumedetect; None on failure."""
+    ffmpeg = which_or_fallback("ffmpeg", "ffmpeg")
+    result = run_cmd(
+        ffmpeg + ["-i", str(path), "-af", "volumedetect", "-f", "null", "-"],
+        check=False,
+    )
+    text = result.stderr or ""
+    mean = re.search(r"mean_volume:\s*(-?[0-9.]+)", text)
+    maximum = re.search(r"max_volume:\s*(-?[0-9.]+)", text)
+    return (
+        float(mean.group(1)) if mean else None,
+        float(maximum.group(1)) if maximum else None,
+    )
+
+
+def silence_in_range(silences, start, end):
+    """Seconds of silence overlapping [start, end)."""
+    total = 0.0
+    for s, e in silences:
+        total += max(0.0, min(e, end) - max(s, start))
+    return total
+
+
+def split_chunks(full_mp3, duration, workdir, silences):
+    """Split into 30-min chunks; return metadata incl. silence / volume info."""
+    ffmpeg = which_or_fallback("ffmpeg", "ffmpeg")
+    if duration > 0:
+        n_chunks = max(1, int((duration + CHUNK_SECONDS - 1) // CHUNK_SECONDS))
+    else:
+        n_chunks = 1
+    log.info("Splitting into %d chunk(s) of %d minutes...",
+             n_chunks, CHUNK_SECONDS // 60)
+    chunks = []
+    for i in range(n_chunks):
+        start = i * CHUNK_SECONDS
+        if duration > 0:
+            end = min(duration, start + CHUNK_SECONDS)
+        else:
+            end = start + CHUNK_SECONDS
+        chunk_path = workdir / ("chunk_%03d.mp3" % i)
+        run_cmd(
+            ffmpeg + ["-y", "-i", str(full_mp3), "-ss", str(start),
+                      "-t", str(end - start), "-c", "copy", str(chunk_path)],
+            check=True,
+        )
+        silent_seconds = silence_in_range(silences, start, end)
+        mean_vol, max_vol = chunk_volume(chunk_path)
+        chunk = {
+            "index": i,
+            "path": chunk_path,
+            "start": start,
+            "end": end,
+            "start_hms": fmt_hms(start),
+            "end_hms": fmt_hms(end),
+            "silent_seconds": silent_seconds,
+            "skip": silent_seconds >= SKIP_IF_SILENT_SECONDS,
+            "mean_volume": mean_vol,
+            "max_volume": max_vol,
+        }
+        log.info("Chunk %d: %s-%s silent=%.0fs mean_vol=%s max_vol=%s %s",
+                 i, chunk["start_hms"], chunk["end_hms"], silent_seconds,
+                 mean_vol, max_vol,
+                 "(SKIP: mostly silent)" if chunk["skip"] else "")
+        chunks.append(chunk)
+    return chunks
+
+
+# ---------------------------------------------------------------------------
+# Step 3 - Gemini (Developer API via google-genai)
+# ---------------------------------------------------------------------------
+
+class GeminiClient:
+    """Thin wrapper: model + fallback, retries, file upload/delete."""
+
+    def __init__(self):
+        if PROVIDER == "vertex":
+            raise NotImplementedError(
+                "SUMMARIZE_PROVIDER=vertex is not implemented yet. "
+                "Future path: authenticate with a GCP service-account key "
+                "(GCP_SA_KEY secret) and use the Vertex AI Gemini endpoint; "
+                "the chunking / writing code does not need to change."
+            )
+        if PROVIDER != "gemini_api":
+            raise ValueError("Unknown SUMMARIZE_PROVIDER: %r" % PROVIDER)
+        if not GEMINI_API_KEY:
+            raise RuntimeError(
+                "GEMINI_API_KEY is not set. "
+                "Add it as a GitHub Actions secret."
+            )
+        try:
+            from google import genai
+        except ImportError as exc:
+            raise RuntimeError(
+                "google-genai is not installed. "
+                "pip install -r scripts/requirements.txt"
+            ) from exc
+        self.client = genai.Client(api_key=GEMINI_API_KEY)
+        self.model = PRIMARY_MODEL
+        self.chunk_model = CHUNK_MODEL
+        self.fallback_model = FALLBACK_MODEL
+
+    @staticmethod
+    def _error_kind(exc):
+        text = str(exc)
+        code = getattr(exc, "code", None)
+        if code in (404, "404") or "404" in text or "NOT_FOUND" in text:
+            return "not_found"
+        if code in (429, "429") or "429" in text or "RESOURCE_EXHAUSTED" in text:
+            return "rate_limited"
+        if code in (500, 502, 503) or "503" in text or "UNAVAILABLE" in text:
+            return "transient"
+        return "other"
+
+    def generate(self, contents, *, task, model=None):
+        """generate_content with exponential-backoff retries + fallback.
+
+        model: the model to try first (default: writing model).
+        On 404 / rate limits, fall back once to FALLBACK_MODEL for this
+        call only, so chunk calls stay on Flash-Lite and writing calls
+        stay on 3.8 Flash unless they fail.
+        """
+        use_model = model or self.model
+        last_exc = None
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                response = self.client.models.generate_content(
+                    model=use_model, contents=contents
+                )
+                text = (response.text or "").strip()
+                if not text:
+                    raise RuntimeError("Gemini returned an empty response.")
+                return text
+            except Exception as exc:
+                last_exc = exc
+                kind = self._error_kind(exc)
+                log.warning("%s: attempt %d/%d failed (%s): %s",
+                            task, attempt, MAX_RETRIES, kind, exc)
+                if attempt < MAX_RETRIES and kind in ("rate_limited", "transient"):
+                    time.sleep(RETRY_BASE_SECONDS * (2 ** (attempt - 1)))
+                    continue
+                if kind in ("not_found", "rate_limited") and use_model != self.fallback_model:
+                    log.warning("Model %s failed (%s); falling back to %s for this call.",
+                                use_model, kind, self.fallback_model)
+                    try:
+                        response = self.client.models.generate_content(
+                            model=self.fallback_model, contents=contents
+                        )
+                        text = (response.text or "").strip()
+                        if text:
+                            return text
+                    except Exception as exc2:
+                        last_exc = exc2
+                break
+        raise RuntimeError("%s failed after retries: %s" % (task, last_exc))
+
+    def analyse_chunk(self, chunk, meta):
+        """Upload one chunk, get a timestamped event list, delete the upload."""
+        log.info("Analysing chunk %d (%s-%s)...",
+                 chunk["index"], chunk["start_hms"], chunk["end_hms"])
+        prompt = (
+            metadata_context(meta)
+            + "あなたは配信の音声を聞いて内容を記録するアナリストです。\n"
+            + "この音声は配信開始から " + chunk["start_hms"] + "〜"
+            + chunk["end_hms"] + " の30分間です。タイムスタンプは配信開始からの"
+            + "経過時間（HH:MM:SS）で、この区間の開始時刻 "
+            + chunk["start_hms"] + " を基準に正確に付けてください。\n"
+            + "音量の目安: 平均 " + str(chunk["mean_volume"]) + " dB、最大 "
+            + str(chunk["max_volume"]) + " dB。"
+            + "声が大きくなっている盛り上がりの場面は見逃さず拾ってください。\n"
+            + "出力は日本語の箇条書きで、起きた出来事・話題・印象的な発言を、"
+            + "タイムスタンプ付きで時系列に列挙してください。"
+            + "出来事が特にない場合は、その旨を1行で書いてください。"
+            + "推測で出来事を作らず、聞き取れた内容だけを書いてください。"
+        )
+        uploaded = self.client.files.upload(file=str(chunk["path"]))
+        try:
+            return self.generate([uploaded, prompt],
+                                 task="chunk %d analysis" % chunk["index"],
+                                 model=self.chunk_model)
+        finally:
+            try:
+                self.client.files.delete(name=uploaded.name)
+            except Exception as exc:
+                log.warning("Could not delete uploaded file %s: %s",
+                            uploaded.name, exc)
+
+
+# ---------------------------------------------------------------------------
+# Step 4 - two-stage writing: 構成作家 (outline) -> 編集者 (article)
+# ---------------------------------------------------------------------------
+
+def make_outline(client, meta, notes):
+    log.info("Stage 1/2: 構成作家 - title, 3 highlights, outline...")
+    prompt = (
+        metadata_context(meta)
+        + "あなたはベテランの構成作家です。以下は長時間配信を30分ごとに"
+        + "分析したメモです。このメモだけを材料に、読者向けブログ記事の"
+        + "構成案を作ってください。\n\n"
+        + "[分析メモ]\n" + "\n\n".join(notes) + "\n\n"
+        + "出力は日本語で、以下の形式でお願いします。\n"
+        + "1. 記事タイトル（1つ、魅力的で内容を表すもの）\n"
+        + "2. 見どころ3選（各1〜2行、タイムスタンプ付き）\n"
+        + "3. 見出し構成（アウトライン、見出しのみの箇条書き）\n"
+        + "メモにない出来事をでっち上げないでください。"
+    )
+    return client.generate(prompt, task="outline (構成作家)",
+                             model=client.model)
+
+
+def write_article(client, meta, notes, outline):
+    log.info("Stage 2/2: 編集者 - full Markdown article...")
+    prompt = (
+        metadata_context(meta)
+        + "あなたは読者に寄り添う編集者です。以下の構成案と分析メモをもとに、"
+        + "日本語のブログ記事を Markdown で執筆してください。\n\n"
+        + "[構成案]\n" + outline + "\n\n"
+        + "[分析メモ]\n" + "\n\n".join(notes) + "\n\n"
+        + "記事の要件:\n"
+        + "- 冒頭に導入文を置くこと。\n"
+        + "- 「本日のタイムライン」として、HH:MM:SS 形式のタイムスタンプ付き"
+        + "  目次（表または箇条書き）を入れること。\n"
+        + "- 見どころ3選のセクションを入れること。\n"
+        + "- 印象的な発言があれば引用として入れること（メモにあるものだけ）。\n"
+        + "- 最後にまとめを入れること。\n"
+        + "- 全体を読みやすい日本語の Markdown にすること。"
+        + "メモにない出来事をでっち上げないでください。"
+    )
+    return client.generate(prompt, task="article (編集者)",
+                             model=client.model)
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+def output_filename(meta, output_dir):
+    """articles/YYYYMMDD_HHMMSS.md - stream date if known, else JST now."""
+    if meta.get("timestamp"):
+        dt = datetime.fromtimestamp(meta["timestamp"], tz=JST)
+    elif meta.get("upload_date") and len(meta["upload_date"]) == 8:
+        dt = datetime.strptime(meta["upload_date"], "%Y%m%d").replace(tzinfo=JST)
+    else:
+        dt = datetime.now(JST)
+    base = dt.strftime("%Y%m%d_%H%M%S")
+    candidate = output_dir / ("%s.md" % base)
+    suffix = 1
+    while candidate.exists():
+        suffix += 1
+        candidate = output_dir / ("%s_%d.md" % (base, suffix))
+    return candidate
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kick-url", required=True, help="Kick archive URL")
+    parser.add_argument("--output-dir", default="articles",
+                        help="Output directory for the Markdown article")
+    parser.add_argument("--model", default=None,
+                        help="Writing Gemini model for outline + article "
+                             "(default: GEMINI_MODEL env or gemini-3.8-flash)")
+    parser.add_argument("--chunk-model", default=None,
+                        help="Chunk-analysis Gemini model "
+                             "(default: GEMINI_CHUNK_MODEL env or "
+                             "gemini-3.5-flash-lite)")
+    parser.add_argument("--verbose", action="store_true", help="Debug logging")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+
+    global PRIMARY_MODEL, CHUNK_MODEL
+    if args.model:
+        PRIMARY_MODEL = args.model
+    if args.chunk_model:
+        CHUNK_MODEL = args.chunk_model
+    log.info("Models: chunk=%s, writing=%s, fallback=%s",
+             CHUNK_MODEL, PRIMARY_MODEL, FALLBACK_MODEL)
+
+    if "kick.com" not in args.kick_url:
+        log.warning("URL does not look like a Kick URL: %s", args.kick_url)
+
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        meta = fetch_metadata(args.kick_url)
+    except Exception as exc:
+        log.error("Failed to fetch metadata / download info: %s", exc)
+        return 1
+
+    try:
+        client = GeminiClient()
+    except (NotImplementedError, RuntimeError, ValueError) as exc:
+        log.error("%s", exc)
+        return 1
+
+    notes = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="kick-summary-") as tmp:
+            workdir = Path(tmp)
+            try:
+                full_mp3 = download_and_convert(args.kick_url, workdir)
+            except Exception as exc:
+                log.error("Audio download / conversion failed: %s", exc)
+                return 1
+            duration = probe_duration(full_mp3)
+            log.info("Total audio duration: %s",
+                     fmt_hms(duration) if duration else "unknown")
+            silences = find_silences(full_mp3)
+            chunks = split_chunks(full_mp3, duration, workdir, silences)
+            analysed = 0
+            for chunk in chunks:
+                if chunk["skip"]:
+                    notes.append(
+                        "[%s-%s] 無音・離席が多く、特筆すべき出来事なし。"
+                        % (chunk["start_hms"], chunk["end_hms"])
+                    )
+                    continue
+                try:
+                    note = client.analyse_chunk(chunk, meta)
+                    notes.append(
+                        "[%s-%s]\n%s"
+                        % (chunk["start_hms"], chunk["end_hms"], note)
+                    )
+                    analysed += 1
+                except Exception as exc:
+                    log.warning("Chunk %d analysis failed, continuing: %s",
+                                chunk["index"], exc)
+                    notes.append(
+                        "[%s-%s] （この区間の解析に失敗しました）"
+                        % (chunk["start_hms"], chunk["end_hms"])
+                    )
+            if analysed == 0:
+                log.error("All chunk analyses failed; no article will be created.")
+                return 1
+    except Exception as exc:
+        log.error("Audio processing failed: %s", exc)
+        return 1
+
+    # Two-stage writing - never a one-shot article from raw notes.
+    try:
+        outline = make_outline(client, meta, notes)
+        article = write_article(client, meta, notes, outline)
+    except Exception as exc:
+        log.error("Article generation failed: %s", exc)
+        return 1
+
+    if not article.strip():
+        log.error("Gemini returned an empty article; no file will be created.")
+        return 1
+
+    out_path = output_filename(meta, output_dir)
+    header = (
+        "<!-- Generated from %s -->\n"
+        % (meta.get("webpage_url") or args.kick_url)
+        + "<!-- Streamer: %s | Game: %s -->\n\n"
+        % (meta.get("uploader") or "unknown", meta.get("game") or "unknown")
+    )
+    out_path.write_text(header + article.strip() + "\n", encoding="utf-8")
+    log.info("Wrote article: %s", out_path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
