@@ -333,9 +333,10 @@ class GeminiClient:
         """generate_content with exponential-backoff retries + fallback.
 
         model: the model to try first (default: writing model).
-        On 404 / rate limits, fall back once to FALLBACK_MODEL for this
-        call only, so chunk calls stay on Flash-Lite and writing calls
-        stay on 3.8 Flash unless they fail.
+        On 404 / rate limits / transient errors (e.g. 503 overload),
+        fall back once to FALLBACK_MODEL for this call only, so chunk
+        calls stay on Flash-Lite and writing calls stay on 3.8 Flash
+        unless they fail.
         """
         use_model = model or self.model
         last_exc = None
@@ -356,7 +357,7 @@ class GeminiClient:
                 if attempt < MAX_RETRIES and kind in ("rate_limited", "transient"):
                     time.sleep(RETRY_BASE_SECONDS * (2 ** (attempt - 1)))
                     continue
-                if kind in ("not_found", "rate_limited") and use_model != self.fallback_model:
+                if kind in ("not_found", "rate_limited", "transient") and use_model != self.fallback_model:
                     log.warning("Model %s failed (%s); falling back to %s for this call.",
                                 use_model, kind, self.fallback_model)
                     try:
