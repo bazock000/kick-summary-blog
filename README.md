@@ -1,2 +1,55 @@
 # kick-summary-blog
-Summarize Kick long live-stream archives into timestamped Japanese blog articles automatically
+
+Kick の長時間配信アーカイブ（約10時間）から、タイムスタンプ付きの日本語ブログ記事を自動で作る。
+
+## 全体像
+
+1. Kick アーカイブの URL を入れる（GitHub Actions の手動実行、または Space のコントロールパネルから）
+2. yt-dlp で音声だけ取り出し、ffmpeg で30分ごとの MP3 に分割（無音区間の検出つき）
+3. Gemini で各区間を分析し、出来事リストを作る
+4. 構成作家（アウトライン）→ 編集者（記事本文）の2段階で Markdown 記事を執筆
+5. `articles/YYYYMMDD_HHMMSS.md` として main ブランチにコミット
+
+重い処理はすべて GitHub Actions で動かす。Muse は Space（コントロールパネル）の見た目だけを受け持つ。
+
+## 使い方
+
+GitHub の Actions タブ → 左の「Summarize Kick archive」→「Run workflow」→ `kick_url` に Kick アーカイブの URL を入れて実行する。`model` と `chunk_model` は初期値のままでよい。
+
+## モデルと無料枠
+
+Gemini Developer API（Google AI Studio）の無料枠で動かす。1日あたりの制限はモデルごとで、10時間配信は区間解析だけで約20回かかるため、モデルを使い分けている。
+
+| 用途 | モデル | 1日あたりの目安 |
+| --- | --- | --- |
+| 区間解析（約20回） | gemini-3.5-flash-lite | 約500回 |
+| 構成・記事執筆（2回） | gemini-3.8-flash | 約20回 |
+
+`gemini-2.5-flash` は使わない（廃止され、3.5-flash-lite に振り替えられるため）。
+
+## 構成
+
+- `scripts/summarize.py` — 要約パイプライン本体
+- `scripts/requirements.txt` — Python 依存関係（google-genai）
+- `.github/workflows/summarize.yml` — Actions ワークフロー（workflow_dispatch）
+- Space「Kick Summary Blog」— 実行・状態確認・記事閲覧のコントロールパネル
+
+## 進捗（2026-12-02 時点）
+
+- [x] GCP プロジェクト `kick-summary-blog` 作成、課金リンク、Vertex AI API 有効化
+- [x] Gemini API キー作成、GitHub Secrets（`GEMINI_API_KEY`）に登録
+- [x] リポジトリ作成、スクリプト・ワークフロー配置
+- [x] Space コントロールパネル作成
+- [ ] 初回実行（#1、2026-12-02 01:09 JST 開始）の結果待ち
+- [ ] 初回記事の品質確認と、必要に応じたプロンプト・分割方法の調整
+- [ ] 長時間（10時間）配信での通し実行
+
+## わかっている課題
+
+- Space からの接続テストは、表示環境によっては `api.github.com` に届かず失敗する。その場合は Actions タブから直接実行する。
+- Kick のダウンロードに Cookie が必要な配信には未対応（必要になれば対応する）。
+- まだエンドツーエンドの動作確認が終わっていない。
+
+## メモ
+
+この README は作業の区切りのいいところで更新する。最終更新: 2026-12-02。
