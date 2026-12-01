@@ -6,8 +6,16 @@ Pipeline (runs in GitHub Actions; heavy work stays out of Muse):
   2. Audio: yt-dlp best audio -> ffmpeg mono 32kbps MP3 -> 30-min chunks.
      ffmpeg silencedetect / volumedetect finds silent gaps and loud peaks.
   3. Analysis: each chunk uploaded to the Gemini Files API, analysed in
-     Japanese (timestamped event list).
+     Japanese (timestamped event list). After every chunk, its note is
+     saved to notes/<stream>.json, so a later run for the same URL can
+     reuse finished chunks instead of analysing them again. The file is
+     committed even when the run fails, so a re-run resumes where the
+     previous run stopped.
   4. Two-stage writing: "構成作家" (outline) then "編集者" (full article).
+
+  Retries: yt-dlp metadata / download and Gemini file uploads are
+  retried (transient errors only; a 402 prepayment error is fatal and
+  is never retried).
 
 Provider design (switchable for a later Vertex AI migration):
   - SUMMARIZE_PROVIDER: "gemini_api" (default) or "vertex" (not implemented).
@@ -22,6 +30,7 @@ Provider design (switchable for a later Vertex AI migration):
 
 Usage:
   python scripts/summarize.py --kick-url <URL> [--output-dir articles]
+                               [--notes-dir notes]
                                [--model gemini-3.8-flash]
                                [--chunk-model gemini-3.5-flash-lite]
 """
@@ -58,6 +67,9 @@ SILENCE_MIN_SECONDS = 5.0
 SKIP_IF_SILENT_SECONDS = 1500
 MAX_RETRIES = 3
 RETRY_BASE_SECONDS = 10.0
+METADATA_MAX_RETRIES = 2
+DOWNLOAD_MAX_RETRIES = 2
+UPLOAD_MAX_RETRIES = 3
 
 JST = ZoneInfo("Asia/Tokyo")
 log = logging.getLogger("summarize")
@@ -96,13 +108,30 @@ def which_or_fallback(tool, module):
 # ---------------------------------------------------------------------------
 
 def fetch_metadata(kick_url):
-    """Return title / streamer / game / date info; missing fields tolerated."""
+    """Return title / streamer / game / date info; missing fields tolerated.
+
+    Retried once: a transient yt-dlp / network failure must not kill a
+    run before it even starts.
+    """
     log.info("Fetching metadata (yt-dlp --dump-json, no download)...")
     yt_dlp = which_or_fallback("yt-dlp", "yt_dlp")
-    result = run_cmd(
-        yt_dlp + ["--dump-json", "--no-download", "--no-playlist", kick_url],
-        check=True,
-    )
+    last_exc = None
+    for attempt in range(1, METADATA_MAX_RETRIES + 1):
+        try:
+            result = run_cmd(
+                yt_dlp + ["--dump-json", "--no-download", "--no-playlist",
+                          kick_url],
+                check=True,
+            )
+            break
+        except Exception as exc:
+            last_exc = exc
+            log.warning("Metadata fetch attempt %d/%d failed: %s",
+                        attempt, METADATA_MAX_RETRIES, exc)
+            if attempt < METADATA_MAX_RETRIES:
+                time.sleep(RETRY_BASE_SECONDS)
+    else:
+        raise RuntimeError("yt-dlp --dump-json failed: %s" % last_exc)
     first_line = next(
         (ln for ln in result.stdout.splitlines() if ln.strip()), ""
     )
@@ -147,15 +176,36 @@ def metadata_context(meta):
 # ---------------------------------------------------------------------------
 
 def download_and_convert(kick_url, workdir):
-    """Download best audio only and convert to mono 32kbps MP3."""
+    """Download best audio only and convert to mono 32kbps MP3.
+
+    yt-dlp retries fragments itself (--retries / --fragment-retries);
+    the whole download is also retried once, so one dropped connection
+    does not fail the run.
+    """
     log.info("Downloading best audio only (yt-dlp)...")
     yt_dlp = which_or_fallback("yt-dlp", "yt_dlp")
     raw_pattern = workdir / "audio.%(ext)s"
-    run_cmd(
-        yt_dlp + ["-f", "bestaudio/best", "--no-playlist", "--no-warnings",
-                  "-o", str(raw_pattern), kick_url],
-        check=True,
-    )
+    last_exc = None
+    for attempt in range(1, DOWNLOAD_MAX_RETRIES + 1):
+        try:
+            run_cmd(
+                yt_dlp + ["-f", "bestaudio/best", "--no-playlist",
+                          "--no-warnings", "--retries", "5",
+                          "--fragment-retries", "5", "--retry-sleep", "10",
+                          "-o", str(raw_pattern), kick_url],
+                check=True,
+            )
+            break
+        except Exception as exc:
+            last_exc = exc
+            log.warning("Download attempt %d/%d failed: %s",
+                        attempt, DOWNLOAD_MAX_RETRIES, exc)
+            for p in workdir.glob("audio.*"):
+                p.unlink(missing_ok=True)
+            if attempt < DOWNLOAD_MAX_RETRIES:
+                time.sleep(RETRY_BASE_SECONDS)
+    else:
+        raise RuntimeError("yt-dlp download failed: %s" % last_exc)
     mp3_path = workdir / "audio.mp3"
     if mp3_path.exists():
         raw = mp3_path
@@ -391,7 +441,7 @@ class GeminiClient:
             + "出来事が特にない場合は、その旨を1行で書いてください。"
             + "推測で出来事を作らず、聞き取れた内容だけを書いてください。"
         )
-        uploaded = self.client.files.upload(file=str(chunk["path"]))
+        uploaded = self.upload_chunk_file(chunk)
         try:
             return self.generate([uploaded, prompt],
                                  task="chunk %d analysis" % chunk["index"],
@@ -402,6 +452,33 @@ class GeminiClient:
             except Exception as exc:
                 log.warning("Could not delete uploaded file %s: %s",
                             uploaded.name, exc)
+
+    def upload_chunk_file(self, chunk):
+        """Upload one chunk MP3, retrying transient failures.
+
+        A 402 / prepayment error is fatal (billing, not transient) and
+        is never retried: retrying it would burn the same failing call.
+        """
+        last_exc = None
+        for attempt in range(1, UPLOAD_MAX_RETRIES + 1):
+            try:
+                return self.client.files.upload(file=str(chunk["path"]))
+            except Exception as exc:
+                last_exc = exc
+                text = str(exc)
+                if "402" in text or "prepayment" in text.lower():
+                    log.error("Chunk %d upload failed with a billing error "
+                              "(402); not retrying: %s",
+                              chunk["index"], exc)
+                    raise
+                kind = self._error_kind(exc)
+                log.warning("Chunk %d upload attempt %d/%d failed (%s): %s",
+                            chunk["index"], attempt, UPLOAD_MAX_RETRIES,
+                            kind, exc)
+                if attempt < UPLOAD_MAX_RETRIES:
+                    time.sleep(RETRY_BASE_SECONDS * (2 ** (attempt - 1)))
+        raise RuntimeError("Chunk %d upload failed after retries: %s"
+                           % (chunk["index"], last_exc))
 
 
 # ---------------------------------------------------------------------------
@@ -452,21 +529,98 @@ def write_article(client, meta, notes, outline):
 # Output
 # ---------------------------------------------------------------------------
 
-def output_filename(meta, output_dir):
-    """articles/YYYYMMDD_HHMMSS.md - stream date if known, else JST now."""
+def output_stem(meta):
+    """YYYYMMDD_HHMMSS stem shared by the article and the notes file."""
     if meta.get("timestamp"):
         dt = datetime.fromtimestamp(meta["timestamp"], tz=JST)
     elif meta.get("upload_date") and len(meta["upload_date"]) == 8:
         dt = datetime.strptime(meta["upload_date"], "%Y%m%d").replace(tzinfo=JST)
     else:
         dt = datetime.now(JST)
-    base = dt.strftime("%Y%m%d_%H%M%S")
+    return dt.strftime("%Y%m%d_%H%M%S")
+
+
+def output_filename(meta, output_dir):
+    """articles/YYYYMMDD_HHMMSS.md - stream date if known, else JST now."""
+    base = output_stem(meta)
     candidate = output_dir / ("%s.md" % base)
     suffix = 1
     while candidate.exists():
         suffix += 1
         candidate = output_dir / ("%s_%d.md" % (base, suffix))
     return candidate
+
+
+# ---------------------------------------------------------------------------
+# Chunk notes: incremental persistence + resume
+# ---------------------------------------------------------------------------
+# notes/<stem>.json holds one entry per chunk, in order:
+#   {"kick_url", "title", "uploader", "duration", "chunks": [
+#     {"index", "start", "end", "start_hms", "end_hms",
+#      "status": "ok" | "skipped" | "failed", "note": str}]}
+# Chunking is deterministic from the audio duration, so a chunk is
+# reusable when its index and start/end match the saved entry and the
+# saved URL is the same stream. The file is written after every chunk,
+# so a run that fails later still leaves its finished work behind, and
+# the workflow commits it even on failure. A re-run for the same URL
+# then skips the finished chunks instead of paying for them again.
+
+def notes_path(notes_dir, stem):
+    return Path(notes_dir) / ("%s.json" % stem)
+
+
+def load_notes(path, kick_url):
+    """Return the saved notes dict if it belongs to this URL, else None."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        log.info("No usable saved notes at %s (%s); starting fresh.",
+                 path, exc)
+        return None
+    saved_urls = (data.get("kick_url") or "", data.get("webpage_url") or "")
+    if kick_url not in saved_urls:
+        log.info("Saved notes at %s are for another stream; ignoring.",
+                 path)
+        return None
+    if not isinstance(data.get("chunks"), list):
+        log.info("Saved notes at %s have no chunk list; ignoring.", path)
+        return None
+    log.info("Loaded saved notes from %s (%d chunk entries).",
+             path, len(data["chunks"]))
+    return data
+
+
+def reusable_note(saved_chunks, chunk):
+    """Return the saved note text for this chunk, or None.
+
+    Only an "ok" entry whose start/end match this chunk counts: the
+    chunk boundaries are derived from the same duration, so a mismatch
+    means the stream (or its chunking) changed.
+    """
+    for entry in saved_chunks:
+        if (entry.get("index") == chunk["index"]
+                and entry.get("start") == chunk["start"]
+                and entry.get("end") == chunk["end"]
+                and entry.get("status") == "ok"):
+            return entry.get("note") or ""
+    return None
+
+
+def save_notes(path, meta, kick_url, entries):
+    """Write the notes file atomically (temp file + rename)."""
+    data = {
+        "kick_url": kick_url,
+        "webpage_url": meta.get("webpage_url") or kick_url,
+        "title": meta.get("title") or "",
+        "uploader": meta.get("uploader") or "",
+        "duration": meta.get("duration"),
+        "chunks": entries,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    tmp.replace(path)
 
 
 # ---------------------------------------------------------------------------
@@ -478,6 +632,9 @@ def main(argv=None):
     parser.add_argument("--kick-url", required=True, help="Kick archive URL")
     parser.add_argument("--output-dir", default="articles",
                         help="Output directory for the Markdown article")
+    parser.add_argument("--notes-dir", default="notes",
+                        help="Directory for per-chunk notes JSON "
+                             "(saved incrementally, reused on re-run)")
     parser.add_argument("--model", default=None,
                         help="Writing Gemini model for outline + article "
                              "(default: GEMINI_MODEL env or gemini-3.8-flash)")
@@ -513,6 +670,12 @@ def main(argv=None):
         log.error("Failed to fetch metadata / download info: %s", exc)
         return 1
 
+    # Saved chunk notes from an earlier run for the same URL (if any).
+    stem = output_stem(meta)
+    notes_file = notes_path(args.notes_dir, stem)
+    saved = load_notes(notes_file, args.kick_url)
+    saved_chunks = saved.get("chunks", []) if saved else []
+
     try:
         client = GeminiClient()
     except (NotImplementedError, RuntimeError, ValueError) as exc:
@@ -520,6 +683,7 @@ def main(argv=None):
         return 1
 
     notes = []
+    entries = []
     try:
         with tempfile.TemporaryDirectory(prefix="kick-summary-") as tmp:
             workdir = Path(tmp)
@@ -535,14 +699,39 @@ def main(argv=None):
             chunks = split_chunks(full_mp3, duration, workdir, silences)
             analysed = 0
             for chunk in chunks:
+                entry = {
+                    "index": chunk["index"],
+                    "start": chunk["start"],
+                    "end": chunk["end"],
+                    "start_hms": chunk["start_hms"],
+                    "end_hms": chunk["end_hms"],
+                }
                 if chunk["skip"]:
-                    notes.append(
-                        "[%s-%s] 無音・離席が多く、特筆すべき出来事なし。"
-                        % (chunk["start_hms"], chunk["end_hms"])
-                    )
+                    entry["status"] = "skipped"
+                    entry["note"] = "無音・離席が多く、特筆すべき出来事なし。"
+                    notes.append("[%s-%s] %s"
+                                 % (chunk["start_hms"], chunk["end_hms"],
+                                    entry["note"]))
+                    entries.append(entry)
+                    save_notes(notes_file, meta, args.kick_url, entries)
+                    continue
+                reused = reusable_note(saved_chunks, chunk)
+                if reused is not None:
+                    log.info("Chunk %d: reusing saved note "
+                             "(no Gemini call).", chunk["index"])
+                    entry["status"] = "ok"
+                    entry["note"] = reused
+                    notes.append("[%s-%s]\n%s"
+                                 % (chunk["start_hms"], chunk["end_hms"],
+                                    reused))
+                    entries.append(entry)
+                    analysed += 1
+                    save_notes(notes_file, meta, args.kick_url, entries)
                     continue
                 try:
                     note = client.analyse_chunk(chunk, meta)
+                    entry["status"] = "ok"
+                    entry["note"] = note
                     notes.append(
                         "[%s-%s]\n%s"
                         % (chunk["start_hms"], chunk["end_hms"], note)
@@ -551,10 +740,15 @@ def main(argv=None):
                 except Exception as exc:
                     log.warning("Chunk %d analysis failed, continuing: %s",
                                 chunk["index"], exc)
+                    entry["status"] = "failed"
+                    entry["note"] = "（この区間の解析に失敗しました）"
                     notes.append(
-                        "[%s-%s] （この区間の解析に失敗しました）"
-                        % (chunk["start_hms"], chunk["end_hms"])
+                        "[%s-%s] %s"
+                        % (chunk["start_hms"], chunk["end_hms"],
+                           entry["note"])
                     )
+                entries.append(entry)
+                save_notes(notes_file, meta, args.kick_url, entries)
             if analysed == 0:
                 log.error("All chunk analyses failed; no article will be created.")
                 return 1
