@@ -114,5 +114,10 @@ jobs:
             echo "Nothing to commit."
           else
             git commit -m "Save article / chunk notes for ${{ inputs.kick_url }} ($(date -u +%Y-%m-%d))"
-            git push
+            # Another run may have pushed since this job checked out, so
+            # rebase onto the latest main before pushing (and retry once).
+            # Without this, two runs finishing together race and the
+            # later push is rejected (run #7, 2026-12-02).
+            git pull --rebase origin main
+            git push || (git pull --rebase origin main && git push)
           fi
