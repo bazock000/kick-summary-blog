@@ -10,6 +10,12 @@
 # and committed even when the run fails, so a re-run for the same URL
 # reuses finished chunks instead of analysing them again.
 #
+# DeepL mode (2026-12-02): workflow_dispatch inputs use_deepl (boolean) and
+# source_lang (e.g. EN, empty = auto-detect) pass --use-deepl /
+# --source-lang to the script; the script translates chunk notes to
+# Japanese with the DeepL API (DEEPL_API_KEY secret). Free tier is
+# 500,000 characters/month; a 10h stream's notes are ~10,000-30,000.
+# The panel also needs a DeepL checkbox + source-language field.
 # Free-tier note: GitHub's free plan allows 2,000 Actions minutes/month
 # and a 6-hour (360 min) limit per job. A ~10h stream usually takes well
 # under that in practice (audio-only download + 30-min chunks), but a very
@@ -39,6 +45,16 @@ on:
         required: false
         type: string
         default: "gemini-3.5-flash-lite"
+      use_deepl:
+        description: "外国語配信をDeepLで日本語に訳す"
+        required: false
+        type: boolean
+        default: false
+      source_lang:
+        description: "配信の言語（例: EN、空欄は自動検出）"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -70,14 +86,23 @@ jobs:
       - name: Summarize Kick archive
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DEEPL_API_KEY: ${{ secrets.DEEPL_API_KEY }}
           GEMINI_MODEL: ${{ inputs.model }}
           GEMINI_CHUNK_MODEL: ${{ inputs.chunk_model }}
           SUMMARIZE_PROVIDER: gemini_api
         run: |
+          DEEPL_FLAGS=""
+          if [ "${{ inputs.use_deepl }}" = "true" ]; then
+            DEEPL_FLAGS="--use-deepl"
+            if [ -n "${{ inputs.source_lang }}" ]; then
+              DEEPL_FLAGS="$DEEPL_FLAGS --source-lang \"${{ inputs.source_lang }}\""
+            fi
+          fi
           python scripts/summarize.py \
             --kick-url "${{ inputs.kick_url }}" \
             --model "${{ inputs.model }}" \
-            --chunk-model "${{ inputs.chunk_model }}"
+            --chunk-model "${{ inputs.chunk_model }}" \
+            $DEEPL_FLAGS
 
       - name: Commit generated article and chunk notes
         if: always()
