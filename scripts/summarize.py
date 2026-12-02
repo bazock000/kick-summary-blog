@@ -408,9 +408,16 @@ class DeepLClient:
     goes to https://api.deepl.com. DEEPL_API_URL overrides the choice.
     The key is sent only in the Authorization header, never in a URL
     or a log line.
+
+    The source language is NEVER sent: DeepL rejected an explicit
+    source_lang with HTTP 400 ("Value for source_lang not supported")
+    for both ES (run #6) and EN (run #8) on 2026-12-02, so the API
+    always auto-detects the source language. --source-lang is still
+    accepted on the command line, but only as a hint for the Gemini
+    chunk-analysis prompt (which language to write the note in).
     """
 
-    def __init__(self, api_key=None, source_lang=None):
+    def __init__(self, api_key=None):
         key = (api_key if api_key is not None else DEEPL_API_KEY).strip()
         if not key:
             raise RuntimeError(
@@ -424,10 +431,9 @@ class DeepLClient:
         else:
             self.base_url = "https://api.deepl.com"
         self.key = key
-        self.source_lang = (source_lang or "").strip().upper() or None
         self.chars_sent = 0
-        log.info("DeepL: endpoint %s (source_lang=%s)",
-                 self.base_url, self.source_lang or "auto")
+        log.info("DeepL: endpoint %s (source language auto-detected)",
+                 self.base_url)
 
     def _request(self, path, data):
         """POST form-encoded; return parsed JSON.
@@ -504,11 +510,10 @@ class DeepLClient:
         """Translate a list of texts to Japanese; return the list in order.
 
         One request carries up to 50 texts; notes are short, so a whole
-        chunk note normally goes in a single request.
+        chunk note normally goes in a single request. source_lang is
+        deliberately not sent (auto-detect); see the class docstring.
         """
         data = [("target_lang", DEEPL_TARGET_LANG)]
-        if self.source_lang:
-            data.append(("source_lang", self.source_lang))
         for text in texts:
             data.append(("text", text))
         result = self._request("/v2/translate", data)
@@ -794,8 +799,10 @@ def make_outline(client, meta, notes):
         + "タイムスタンプを付けること）\n"
         + "3. 見出し構成（アウトライン、見出しのみの箇条書き）\n"
         + "タイムラインや見どころのタイムスタンプは、配信開始からの絶対時刻"
-        + "で、時系列順（単調増加）に並べること。配信時間の範囲外の時刻は"
-        + "使わないこと。メモにない出来事をでっち上げないでください。"
+        + "で、時系列順（単調増加）に並べること。タイムスタンプは必ず"
+        + " HH:MM:SS 形式で書くこと（MM:SS 形式は使わないこと）。"
+        + "配信時間の範囲外の時刻は使わないこと。メモにない出来事を"
+        + "でっち上げないでください。"
     )
     return client.generate(prompt, task="outline (構成作家)",
                              model=client.model)
@@ -813,9 +820,11 @@ def write_article(client, meta, notes, outline):
         + "- 冒頭の導入文で配信時間（配信情報にある時間）を明記すること。\n"
         + "  導入文で自分自身（編集者・AIなど）について語らないこと。\n"
         + "- 「本日のタイムライン」として、HH:MM:SS 形式のタイムスタンプ付き"
-        + "  目次（表または箇条書き）を入れること。タイムラインは配信全体を"
-        + "  カバーし、時系列順（単調増加）に並べること。出来事のあった区間は"
-        + "  できるだけ拾い、各時間帯の主な出来事が抜けないようにすること。\n"
+        + "  目次（表または箇条書き）を入れること。時刻は必ず HH:MM:SS 形式"
+        + "  で書くこと。MM:SS 形式（例: 01:18）は使わないこと（正しくは"
+        + "  00:01:18）。タイムラインは配信全体をカバーし、時系列順"
+        + "  （単調増加）に並べること。出来事のあった区間はできるだけ拾い、"
+        + "  各時間帯の主な出来事が抜けないようにすること。\n"
         + "  配信時間の範囲外の時刻は使わないこと。\n"
         + "- 見どころ3選のセクションを入れること。各項目の先頭に必ず"
         + "  HH:MM:SS のタイムスタンプを付けること。\n"
@@ -905,13 +914,19 @@ def reusable_note(saved_chunks, chunk):
 
     Only an "ok" entry whose start/end match this chunk counts: the
     chunk boundaries are derived from the same duration, so a mismatch
-    means the stream (or its chunking) changed.
+    means the stream (or its chunking) changed. An entry whose
+    translation explicitly failed (translated is False) is never
+    reused: its note is in the spoken language, not Japanese, so the
+    chunk must be re-analysed (and re-translated in DeepL mode).
+    Entries from a run without DeepL have no "translated" field and
+    are already Japanese, so they are reusable as-is.
     """
     for entry in saved_chunks:
         if (entry.get("index") == chunk["index"]
                 and entry.get("start") == chunk["start"]
                 and entry.get("end") == chunk["end"]
-                and entry.get("status") == "ok"):
+                and entry.get("status") == "ok"
+                and entry.get("translated") is not False):
             return entry.get("note") or ""
     return None
 
@@ -959,8 +974,10 @@ def main(argv=None):
                              "then translated; outline / article stay the "
                              "same.")
     parser.add_argument("--source-lang", default=None,
-                        help="Spoken language of the stream for DeepL "
-                             "mode, e.g. EN (default: auto-detect)")
+                        help="Spoken language of the stream, e.g. EN "
+                             "(default: auto-detect). Only a hint for the "
+                             "chunk-analysis prompt; DeepL itself always "
+                             "auto-detects the source language.")
     parser.add_argument("--verbose", action="store_true", help="Debug logging")
     args = parser.parse_args(argv)
 
@@ -1008,7 +1025,7 @@ def main(argv=None):
     note_lang = "日本語"
     if args.use_deepl:
         try:
-            deepl = DeepLClient(source_lang=args.source_lang)
+            deepl = DeepLClient()
             deepl.usage()
         except RuntimeError as exc:
             log.error("%s", exc)
