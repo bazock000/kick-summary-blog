@@ -1028,7 +1028,9 @@ def write_article(client, meta, notes, outline):
         + "[構成案]\n" + outline + "\n\n"
         + "[分析メモ]\n" + "\n\n".join(notes) + "\n\n"
         + "記事の要件:\n"
-        + "- 冒頭の導入文で配信時間（配信情報にある時間）を明記すること。\n"
+        + "- 冒頭の導入文で配信日と配信時間を明記すること。\n"
+        + "  配信日は配信情報にある日付で、YYYYMMDD の形のときは「2026年11月15日」\n"
+        + "  のように読みやすい形に直すこと。日付が「不明」のときは書かなくてよい。\n"
         + "  導入文で自分自身（編集者・AIなど）について語らないこと。\n"
         + "- 「本日のタイムライン」として、HH:MM:SS 形式のタイムスタンプ付き"
         + "  目次（表または箇条書き）を入れること。時刻は必ず HH:MM:SS 形式"
@@ -1150,6 +1152,8 @@ def save_notes(path, meta, kick_url, entries):
         "title": meta.get("title") or "",
         "uploader": meta.get("uploader") or "",
         "duration": meta.get("duration"),
+        "upload_date": meta.get("upload_date") or "",
+        "timestamp": meta.get("timestamp"),
         "chunks": entries,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
