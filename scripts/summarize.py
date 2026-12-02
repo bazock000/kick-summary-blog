@@ -1122,6 +1122,31 @@ def load_notes(path, kick_url):
     return data
 
 
+def find_saved_entry(saved_chunks, chunk):
+    """The saved entry for this chunk, if any (index + start/end match)."""
+    for entry in saved_chunks or []:
+        if (entry.get("index") == chunk["index"]
+                and entry.get("start") == chunk["start"]
+                and entry.get("end") == chunk["end"]):
+            return entry
+    return None
+
+
+def carry_reused_fields(entry, saved_entry):
+    """Keep a reused note's translation fields.
+
+    When a chunk is reused, the entry is rebuilt from scratch, so the
+    saved note's `translated` flag and `note_source` would be lost and
+    the re-saved notes would claim translated=None for a note that is
+    already Japanese. Copy them over so the notes file stays truthful.
+    """
+    if saved_entry is not None:
+        for key in ("translated", "note_source"):
+            if key in saved_entry:
+                entry[key] = saved_entry[key]
+    return entry
+
+
 def reusable_note(saved_chunks, chunk):
     """Return the saved note text for this chunk, or None.
 
@@ -1134,13 +1159,11 @@ def reusable_note(saved_chunks, chunk):
     Entries from a run without DeepL have no "translated" field and
     are already Japanese, so they are reusable as-is.
     """
-    for entry in saved_chunks:
-        if (entry.get("index") == chunk["index"]
-                and entry.get("start") == chunk["start"]
-                and entry.get("end") == chunk["end"]
-                and entry.get("status") == "ok"
-                and entry.get("translated") is not False):
-            return entry.get("note") or ""
+    entry = find_saved_entry(saved_chunks, chunk)
+    if (entry is not None
+            and entry.get("status") == "ok"
+            and entry.get("translated") is not False):
+        return entry.get("note") or ""
     return None
 
 
@@ -1298,6 +1321,8 @@ def main(argv=None):
                              "(no Gemini call).", chunk["index"])
                     entry["status"] = "ok"
                     entry["note"] = reused
+                    carry_reused_fields(
+                        entry, find_saved_entry(saved_chunks, chunk))
                     notes.append("[%s-%s]\n%s"
                                  % (chunk["start_hms"], chunk["end_hms"],
                                     reused))
