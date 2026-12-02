@@ -95,6 +95,7 @@ METADATA_MAX_RETRIES = 2
 DOWNLOAD_MAX_RETRIES = 2
 UPLOAD_MAX_RETRIES = 3
 DEEPL_MAX_RETRIES = 3
+DEEPL_MAX_TEXTS_PER_REQUEST = 50
 DEEPL_TARGET_LANG = "JA"
 
 JST = ZoneInfo("Asia/Tokyo")
@@ -542,6 +543,57 @@ def count_note_timestamps(note):
     return len(TIMESTAMP_RE.findall(note or ""))
 
 
+def sanitize_note_timestamps(note, chunk):
+    """Drop HH:MM:SS stamps that fall outside this chunk's [start, end]
+    range (60 s tolerance, same as the validation).
+
+    Gemini sometimes invents a long transcript whose timestamps run far
+    past the chunk's end (e.g. up to 24:03:08 for a 54-minute stream);
+    the one correction attempt cannot repair that many stamps. Removing
+    the impossible stamps — the event text stays — guarantees the
+    outline / article stages can only use timestamps inside this
+    chunk, so the timeline can never run past the stream's end. A
+    line-leading stamp is removed together with the ":" or " - "
+    separator that followed it; a stamp anywhere else in the text is
+    removed on its own. Returns (note, removed_count).
+    """
+    if not note:
+        return note, 0
+    start, end = chunk["start"] - 60, chunk["end"] + 60
+    removed = [0]
+
+    def in_range(h, m, s):
+        total = int(h) * 3600 + int(m) * 60 + int(s)
+        return start <= total <= end
+
+    stamp_line_re = re.compile(
+        r"^(\s*(?:[-*]\s+)?)(?:\**\s*)?"
+        r"(\d{1,3}:[0-5]\d:[0-5]\d)(?:\**)?")
+
+    def clean_line(line):
+        match = stamp_line_re.match(line)
+        if not match:
+            return line
+        h, m, s = match.group(2).split(":")
+        if in_range(h, m, s):
+            return line
+        removed[0] += 1
+        rest = line[match.end():]
+        rest = re.sub(r"^\s*(?::\s*)?(?:-\s*)?", "", rest)
+        return match.group(1) + rest
+
+    note = "\n".join(clean_line(line) for line in note.splitlines())
+
+    def strip_bad(match):
+        if in_range(match.group(1), match.group(2), match.group(3)):
+            return match.group(0)
+        removed[0] += 1
+        return ""
+
+    note = TIMESTAMP_RE.sub(strip_bad, note)
+    return note, removed[0]
+
+
 class DeepLClient:
     """Translate chunk notes to Japanese via the DeepL API (stdlib only).
 
@@ -651,22 +703,28 @@ class DeepLClient:
     def translate_texts(self, texts):
         """Translate a list of texts to Japanese; return the list in order.
 
-        One request carries up to 50 texts; notes are short, so a whole
-        chunk note normally goes in a single request. source_lang is
-        deliberately not sent (auto-detect); see the class docstring.
+        DeepL allows at most 50 texts per request, so long notes are
+        sent in batches (a chunk note can have 240 timestamped lines;
+        sending them all at once came back 400 and the whole chunk
+        stayed untranslated). source_lang is deliberately not sent
+        (auto-detect); see the class docstring.
         """
-        data = [("target_lang", DEEPL_TARGET_LANG)]
-        for text in texts:
-            data.append(("text", text))
-        result = self._request("/v2/translate", data)
-        translated = [item.get("text", "")
-                      for item in result.get("translations", [])]
-        if len(translated) != len(texts):
-            raise RuntimeError(
-                "DeepL returned %d translations for %d texts."
-                % (len(translated), len(texts)))
-        self.chars_sent += sum(len(t) for t in texts)
-        return translated
+        translated_all = []
+        for i in range(0, len(texts), DEEPL_MAX_TEXTS_PER_REQUEST):
+            batch = texts[i:i + DEEPL_MAX_TEXTS_PER_REQUEST]
+            data = [("target_lang", DEEPL_TARGET_LANG)]
+            for text in batch:
+                data.append(("text", text))
+            result = self._request("/v2/translate", data)
+            translated = [item.get("text", "")
+                          for item in result.get("translations", [])]
+            if len(translated) != len(batch):
+                raise RuntimeError(
+                    "DeepL returned %d translations for %d texts."
+                    % (len(translated), len(batch)))
+            self.chars_sent += sum(len(t) for t in batch)
+            translated_all.extend(translated)
+        return translated_all
 
     def translate_note(self, note, chunk):
         """Translate one chunk note to Japanese, keeping timestamps intact.
@@ -887,6 +945,17 @@ class GeminiClient:
                     log.warning("Chunk %d: timestamp fix failed (%s); "
                                 "keeping the original note.",
                                 chunk["index"], exc)
+            # Whatever the fix attempt produced, never let an impossible
+            # timestamp reach the saved note: strip stamps outside this
+            # chunk (the event text stays), so the outline / article can
+            # only use timestamps inside the chunk.
+            remaining = validate_note_timestamps(note, chunk)
+            if remaining:
+                note, removed = sanitize_note_timestamps(note, chunk)
+                log.warning("Chunk %d: stripped %d out-of-range timestamp(s) "
+                            "from the note (%s).",
+                            chunk["index"], removed,
+                            ", ".join(remaining[:5]))
             return note
         finally:
             try:
