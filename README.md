@@ -9,6 +9,7 @@ Kick の長時間配信アーカイブ（約10時間）から、タイムスタ�
 3. Gemini で各区間を分析し、出来事リストを作る
 4. 構成作家（アウトライン）→ 編集者（記事本文）の2段階で Markdown 記事を執筆
 5. `articles/YYYYMMDD_HHMMSS.md` として main ブランチにコミット
+6. （出口）パネルで記事を選び、フロントマターを付けて ai-blog に置き、公開ワークフローで Hatena ブログに下書き登録する（公開は人が判断する）
 
 重い処理はすべて GitHub Actions で動かす。Muse は Space（コントロールパネル）の見た目だけを受け持つ。
 
@@ -17,6 +18,16 @@ Kick の長時間配信アーカイブ（約10時間）から、タイムスタ�
 GitHub の Actions タブ → 左の「Summarize Kick archive」→「Run workflow」→ `kick_url` に Kick アーカイブの URL を入れて実行する。`model` と `chunk_model` は初期値のままでよい。クリップの URL（`kick.com/<配信者>/clips/clip_...`）もそのまま入れられる。短いクリップは1区間だけの短い記事になる。
 
 外国語の配信を日本語の記事にする場合は `use_deepl` にチェックを入れ、`source_lang` に配信の言語（EN / ES など）を入れる。パネルには「外国語配信をDeepLで日本語に訳す」チェックボックスと「配信の言語」欄がある。
+
+## 決まったこと（2026-12-02）
+
+- パイプラインの中身（`scripts/summarize.py` / `.github/workflows/summarize.yml`）は修正しない。
+- 出口は AI ブログ（bazock000/ai-blog）で使っているテンプレートとワークフローをそのまま使う。記事を `templates/entry.html` のテンプレートに当てはめ、Hatena ブログに下書き登録する（公開は人が判断する）。
+- 橋渡しはパイプラインの外でやる。パネルが記事と notes.json を取ってきて、配信タイトル・配信者・ゲームから YAML フロントマター（title と category）を作って記事の先頭に付け、ai-blog の `articles/kick-<ファイル名>` に置いて、公開ワークフローを ARTICLE / IMAGE の入力で回す。アイキャッチは共通の既定のもの（`assets/01-ai-blog-system/eyecatch.png`）を使う。
+- 公開ワークフロー（ai-blog の publish.yml）には ARTICLE / IMAGE の入力を足した（既定値は今まで通り）。これで記事ごとに指定できる。
+- 外国語の配信を翻訳して短い記事を作っただけではコンテクストを伝えきることが難しい。立ち上げしばらくは、コンテクストを伝えやすい日本語の有名配信者の配信要約をいくつか動かして動作を確認する。
+- 日本語配信者についても解説の質が上がるように、配信者ごとの背景情報を別で集めてきて、人間が確認したうえで AI に預ける仕組みを、このアーキテクチャの外に別で作る。
+- 通しのテスト（要約 → 橋渡し → 下書き登録）はあとでやる。
 
 ## モデルと無料枠
 
@@ -47,7 +58,7 @@ Kick の動画 API は VOD の ID を渡しても空を返すため、yt-dlp は
 - `scripts/summarize.py` — 要約パイプライン本体
 - `scripts/requirements.txt` — Python 依存関係（google-genai）
 - `.github/workflows/summarize.yml` — Actions ワークフロー（workflow_dispatch）
-- Space「Kick Summary Blog」— 実行・状態確認・記事閲覧のコントロールパネル
+- Space「Kick Summary Blog」— 実行・状態確認・記事閲覧のコントロールパネル。出口の欄（「5. 出口（はてなブログへ下書き登録）」）では、記事を選んでフロントマターを付け、ai-blog に置いて公開ワークフローを回す
 
 ## 進捗（2026-12-02 時点）
 
@@ -107,4 +118,4 @@ Kick の動画 API は VOD の ID を渡しても空を返すため、yt-dlp は
 
 ## メモ
 
-この README は作業の区切りのいいところで更新する。最終更新: 2026-12-02（実行 #14 まで）。
+この README は作業の区切りのいいところで更新する。最終更新: 2026-12-02（決まったことを追加）。
