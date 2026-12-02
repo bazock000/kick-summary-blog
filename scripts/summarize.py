@@ -2,7 +2,11 @@
 """Summarize a Kick long live-stream archive into a Japanese blog article.
 
 Pipeline (runs in GitHub Actions; heavy work stays out of Muse):
-  1. Metadata: yt-dlp --dump-json (no download).
+  1. Metadata: yt-dlp --dump-json (no download). When yt-dlp returns
+     only a generic title (Kick's own video API answers nothing for a
+     VOD id), the video page itself is fetched and its JSON-LD
+     VideoObject (+ the embedded getVideo data for the category) fills
+     in title / date / duration / streamer / category.
   2. Audio: yt-dlp best audio -> ffmpeg mono 32kbps MP3 -> 30-min chunks.
      ffmpeg silencedetect / volumedetect finds silent gaps and loud peaks.
   3. Analysis: each chunk uploaded to the Gemini Files API, analysed in
@@ -129,15 +133,137 @@ def which_or_fallback(tool, module):
 # Step 1 - metadata via yt-dlp --dump-json (no download)
 # ---------------------------------------------------------------------------
 
+def parse_iso8601_duration(text):
+    """"PT54M48S" -> 3288 (seconds); anything unparsable -> None."""
+    if not text:
+        return None
+    match = re.fullmatch(
+        r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?", (text or "").strip()
+    )
+    if not match:
+        return None
+    hours, minutes, seconds = match.groups()
+    total = (int(hours or 0) * 3600 + int(minutes or 0) * 60
+             + float(seconds or 0))
+    return int(total) if total > 0 else None
+
+
+def parse_upload_date(text):
+    """"2026-11-15T19:40:34.000Z" -> ("20261115", epoch seconds)."""
+    if not text:
+        return "", None
+    try:
+        dt = datetime.fromisoformat((text or "").strip().replace("Z", "+00:00"))
+    except ValueError:
+        return "", None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.strftime("%Y%m%d"), int(dt.timestamp())
+
+
+def fetch_metadata_from_page(kick_url):
+    """Fallback metadata from the video page itself (no login needed).
+
+    Kick's own video API (/api/v2/videos/<uuid>) returns an empty
+    {"message": ""}, so yt-dlp falls back to a generic
+    "kick-vod video #<id>" title with no duration / uploader — but the
+    page carries everything: a JSON-LD VideoObject (title, uploadDate,
+    duration as ISO 8601, language, creator, views) and the embedded
+    getVideo data (category, channel username, duration in seconds).
+    Returns the fields found (possibly an empty dict); never raises.
+    """
+    try:
+        req = urllib.request.Request(
+            kick_url,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
+                     "AppleWebKit/537.36 (KHTML, like Gecko) "
+                     "Chrome/120.0 Safari/537.36"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            html = resp.read().decode("utf-8", "replace")
+    except Exception as exc:
+        log.warning("Video-page metadata fetch failed: %s", exc)
+        return {}
+    out = {}
+    # 1. JSON-LD VideoObject: title / date / duration / language.
+    for block in re.finditer(
+            r'<script type="application/ld\+json">(.*?)</script>',
+            html, re.S):
+        try:
+            data = json.loads(block.group(1))
+        except (json.JSONDecodeError, ValueError):
+            continue
+        nodes = []
+        if isinstance(data, dict):
+            nodes = data.get("@graph", []) or []
+            if data.get("@type") == "VideoObject":
+                nodes = [data]
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("@type") != "VideoObject":
+                continue
+            if node.get("name"):
+                out["title"] = node["name"]
+            upload_date, timestamp = parse_upload_date(node.get("uploadDate"))
+            if upload_date:
+                out["upload_date"] = upload_date
+            if timestamp:
+                out["timestamp"] = timestamp
+            duration = parse_iso8601_duration(node.get("duration"))
+            if duration:
+                out["duration"] = duration
+            creator = node.get("creator") or {}
+            creator_id = creator.get("@id", "") if isinstance(creator, dict) else ""
+            slug = re.search(r"kick\.com/([^#/]+)", creator_id)
+            if slug:
+                out["uploader"] = slug.group(1)
+            if node.get("inLanguage"):
+                out["language"] = node["inLanguage"]
+            break
+        if out:
+            break
+    # 2. Embedded getVideo data (this VOD only): category + channel
+    #    username + duration in seconds. The blob is JSON-escaped inside
+    #    the page, so unescape before matching, and scope the search to
+    #    the text right after the getVideo marker.
+    marker = html.find("getVideo")
+    if marker >= 0:
+        window = html[marker:marker + 6000].replace('\\"', '"')
+        cat = re.search(r'"category":\{"id":\d+,"name":"([^"]+)"', window)
+        if cat:
+            out.setdefault("game", cat.group(1))
+        chan = re.search(
+            r'"channel":\{"id":\d+,"slug":"[^"]+","username":"([^"]+)"',
+            window)
+        if chan:
+            out["uploader"] = chan.group(1)
+        dur = re.search(r'"duration":(\d+)', window)
+        if dur:
+            out.setdefault("duration", int(dur.group(1)))
+    # 3. Streamer handle from the URL itself, as a last resort.
+    if not out.get("uploader"):
+        slug = re.search(r"kick\.com/([^/]+)/videos/", kick_url)
+        if slug:
+            out["uploader"] = slug.group(1)
+    if out:
+        log.info("Video-page metadata: title=%r streamer=%r game=%r "
+                 "date=%s duration=%s",
+                 out.get("title"), out.get("uploader"), out.get("game"),
+                 out.get("upload_date"), out.get("duration"))
+    return out
+
+
 def fetch_metadata(kick_url):
     """Return title / streamer / game / date info; missing fields tolerated.
 
     Retried once: a transient yt-dlp / network failure must not kill a
-    run before it even starts.
+    run before it even starts. If yt-dlp fails outright, or returns
+    only a generic title with no duration / uploader (the usual Kick
+    VOD case), the video page itself is fetched as a fallback.
     """
     log.info("Fetching metadata (yt-dlp --dump-json, no download)...")
     yt_dlp = which_or_fallback("yt-dlp", "yt_dlp")
     last_exc = None
+    result = None
     for attempt in range(1, METADATA_MAX_RETRIES + 1):
         try:
             result = run_cmd(
@@ -152,16 +278,19 @@ def fetch_metadata(kick_url):
                         attempt, METADATA_MAX_RETRIES, exc)
             if attempt < METADATA_MAX_RETRIES:
                 time.sleep(RETRY_BASE_SECONDS)
+    info = {}
+    if result is None:
+        log.warning("yt-dlp --dump-json failed (%s); trying the video "
+                    "page instead.", last_exc)
     else:
-        raise RuntimeError("yt-dlp --dump-json failed: %s" % last_exc)
-    first_line = next(
-        (ln for ln in result.stdout.splitlines() if ln.strip()), ""
-    )
-    try:
-        info = json.loads(first_line) if first_line else {}
-    except json.JSONDecodeError:
-        log.warning("Could not parse yt-dlp metadata JSON; continuing.")
-        info = {}
+        first_line = next(
+            (ln for ln in result.stdout.splitlines() if ln.strip()), ""
+        )
+        try:
+            info = json.loads(first_line) if first_line else {}
+        except json.JSONDecodeError:
+            log.warning("Could not parse yt-dlp metadata JSON; continuing.")
+            info = {}
     categories = info.get("categories") or []
     meta = {
         "title": info.get("title") or "",
@@ -175,6 +304,19 @@ def fetch_metadata(kick_url):
         "webpage_url": info.get("webpage_url") or kick_url,
         "video_id": str(info.get("id") or ""),
     }
+    needs_page = (
+        not meta["title"] or meta["title"].startswith("kick-vod video #")
+        or not meta["duration"] or not meta["uploader"]
+    )
+    if needs_page:
+        page = fetch_metadata_from_page(kick_url)
+        for key in ("title", "uploader", "game", "upload_date",
+                    "timestamp", "duration"):
+            if page.get(key) and (
+                    not meta.get(key)
+                    or (key == "title"
+                        and meta["title"].startswith("kick-vod video #"))):
+                meta[key] = page[key]
     log.info("Metadata: title=%r streamer=%r game=%r date=%s duration=%s",
              meta["title"], meta["uploader"], meta["game"],
              meta["upload_date"], meta["duration"])
@@ -1053,6 +1195,10 @@ def main(argv=None):
             duration = probe_duration(full_mp3)
             log.info("Total audio duration: %s",
                      fmt_hms(duration) if duration else "unknown")
+            if not meta.get("duration") and duration:
+                # Last resort for the intro: the probed audio length.
+                meta["duration"] = duration
+                log.info("Duration from audio probe: %s", fmt_hms(duration))
             silences = find_silences(full_mp3)
             chunks = split_chunks(full_mp3, duration, workdir, silences)
             analysed = 0
