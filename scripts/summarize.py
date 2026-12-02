@@ -17,6 +17,18 @@ Pipeline (runs in GitHub Actions; heavy work stays out of Muse):
   retried (transient errors only; a 402 prepayment error is fatal and
   is never retried).
 
+  DeepL mode (--use-deepl): for a stream in a foreign language,
+  chunk notes are written in the language spoken in the audio and then
+  translated to Japanese with the DeepL API, so the outline / article
+  stages work from Japanese notes exactly as usual. The notes file
+  keeps both the original text ("note_source") and the Japanese
+  translation ("note"), so a re-run reuses the Japanese note and does
+  not pay for the translation again. DeepL API Free allows 500,000
+  characters/month; a 10h stream's notes are roughly 10,000-30,000
+  characters. The key goes in the DEEPL_API_KEY secret; a key ending
+  in ":fx" uses https://api-free.deepl.com, any other key uses
+  https://api.deepl.com (DEEPL_API_URL overrides the endpoint).
+
 Provider design (switchable for a later Vertex AI migration):
   - SUMMARIZE_PROVIDER: "gemini_api" (default) or "vertex" (not implemented).
   - GEMINI_API_KEY: Google AI Studio key, from GitHub Secrets.
@@ -27,12 +39,15 @@ Provider design (switchable for a later Vertex AI migration):
     A 10h stream needs about 20 chunk calls + 2 writing calls, so chunk
     calls use Flash-Lite and only the 2 writing calls use 3.8 Flash.
   - GEMINI_FALLBACK_MODEL: default "gemini-3.5-flash-lite".
+  - DEEPL_API_KEY: DeepL API key, from GitHub Secrets (only needed
+    with --use-deepl).
 
 Usage:
   python scripts/summarize.py --kick-url <URL> [--output-dir articles]
                                [--notes-dir notes]
                                [--model gemini-3.8-flash]
                                [--chunk-model gemini-3.5-flash-lite]
+                               [--use-deepl] [--source-lang EN]
 """
 
 from __future__ import annotations
@@ -47,6 +62,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -60,6 +78,8 @@ CHUNK_MODEL = os.environ.get(
 FALLBACK_MODEL = os.environ.get(
     "GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite"
 ).strip()
+DEEPL_API_KEY = os.environ.get("DEEPL_API_KEY", "").strip()
+DEEPL_API_URL = os.environ.get("DEEPL_API_URL", "").strip()
 
 CHUNK_SECONDS = 30 * 60
 SILENCE_NOISE_DB = -35
@@ -70,6 +90,8 @@ RETRY_BASE_SECONDS = 10.0
 METADATA_MAX_RETRIES = 2
 DOWNLOAD_MAX_RETRIES = 2
 UPLOAD_MAX_RETRIES = 3
+DEEPL_MAX_RETRIES = 3
+DEEPL_TARGET_LANG = "JA"
 
 JST = ZoneInfo("Asia/Tokyo")
 log = logging.getLogger("summarize")
@@ -373,6 +395,187 @@ def validate_note_timestamps(note, chunk):
     return bad
 
 
+def count_note_timestamps(note):
+    """How many HH:MM:SS stamps a note contains (translation check)."""
+    return len(TIMESTAMP_RE.findall(note or ""))
+
+
+class DeepLClient:
+    """Translate chunk notes to Japanese via the DeepL API (stdlib only).
+
+    Endpoint is picked from the key: a key ending in ":fx" is a DeepL
+    API Free key and goes to https://api-free.deepl.com; any other key
+    goes to https://api.deepl.com. DEEPL_API_URL overrides the choice.
+    The key is sent only in the Authorization header, never in a URL
+    or a log line.
+    """
+
+    def __init__(self, api_key=None, source_lang=None):
+        key = (api_key if api_key is not None else DEEPL_API_KEY).strip()
+        if not key:
+            raise RuntimeError(
+                "DEEPL_API_KEY is not set. "
+                "Add it as a GitHub Actions secret (DeepL API Free key)."
+            )
+        if DEEPL_API_URL:
+            self.base_url = DEEPL_API_URL.rstrip("/")
+        elif key.endswith(":fx"):
+            self.base_url = "https://api-free.deepl.com"
+        else:
+            self.base_url = "https://api.deepl.com"
+        self.key = key
+        self.source_lang = (source_lang or "").strip().upper() or None
+        self.chars_sent = 0
+        log.info("DeepL: endpoint %s (source_lang=%s)",
+                 self.base_url, self.source_lang or "auto")
+
+    def _request(self, path, data):
+        """POST form-encoded; return parsed JSON.
+
+        Retries 429 / 529 (rate limits) with Retry-After; 456 means the
+        free monthly quota is exhausted and is fatal; 401 / 403 means a
+        bad key or wrong endpoint and is fatal.
+        """
+        url = self.base_url + path
+        body = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
+        req = urllib.request.Request(url, data=body, method="POST")
+        req.add_header("Authorization", "DeepL-Auth-Key " + self.key)
+        req.add_header("Content-Type",
+                       "application/x-www-form-urlencoded")
+        last_exc = None
+        for attempt in range(1, DEEPL_MAX_RETRIES + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                status = exc.code
+                if status == 456:
+                    raise RuntimeError(
+                        "DeepL monthly character quota is exhausted "
+                        "(HTTP 456). The run stops here; wait for the "
+                        "next billing period or switch to a Pro key."
+                    ) from exc
+                if status in (401, 403):
+                    raise RuntimeError(
+                        "DeepL rejected the API key (HTTP %d). Check that "
+                        "DEEPL_API_KEY is correct and matches this "
+                        "endpoint (Free keys end in :fx and must use "
+                        "api-free.deepl.com)." % status
+                    ) from exc
+                retry_after = 0
+                try:
+                    retry_after = int(
+                        (exc.headers or {}).get("Retry-After") or 0)
+                except ValueError:
+                    retry_after = 0
+                if status in (429, 529) and attempt < DEEPL_MAX_RETRIES:
+                    wait = retry_after or RETRY_BASE_SECONDS * attempt
+                    log.warning("DeepL HTTP %d; retrying in %ds "
+                                "(attempt %d/%d).",
+                                status, wait, attempt, DEEPL_MAX_RETRIES)
+                    time.sleep(wait)
+                    continue
+                raise RuntimeError(
+                    "DeepL request failed (HTTP %d): %s"
+                    % (status, (exc.read() or b"")[:500].decode(
+                        "utf-8", "replace"))
+                ) from exc
+            except (urllib.error.URLError, TimeoutError) as exc:
+                last_exc = exc
+                if attempt < DEEPL_MAX_RETRIES:
+                    time.sleep(RETRY_BASE_SECONDS * attempt)
+                    continue
+                raise RuntimeError(
+                    "DeepL request failed: %s" % exc) from exc
+        raise RuntimeError("DeepL request failed: %s" % last_exc)
+
+    def usage(self):
+        """Log the current monthly character usage (free call)."""
+        try:
+            data = self._request("/v2/usage", {})
+            log.info("DeepL usage: %s / %s characters this period.",
+                     data.get("character_count"),
+                     data.get("character_limit"))
+        except Exception as exc:
+            log.warning("Could not read DeepL usage: %s", exc)
+
+    def translate_texts(self, texts):
+        """Translate a list of texts to Japanese; return the list in order.
+
+        One request carries up to 50 texts; notes are short, so a whole
+        chunk note normally goes in a single request.
+        """
+        data = [("target_lang", DEEPL_TARGET_LANG)]
+        if self.source_lang:
+            data.append(("source_lang", self.source_lang))
+        for text in texts:
+            data.append(("text", text))
+        result = self._request("/v2/translate", data)
+        translated = [item.get("text", "")
+                      for item in result.get("translations", [])]
+        if len(translated) != len(texts):
+            raise RuntimeError(
+                "DeepL returned %d translations for %d texts."
+                % (len(translated), len(texts)))
+        self.chars_sent += sum(len(t) for t in texts)
+        return translated
+
+    def translate_note(self, note, chunk):
+        """Translate one chunk note to Japanese, keeping timestamps intact.
+
+        The whole note is translated as one text (best context). If the
+        result lost or broke timestamps, retry line by line, translating
+        only the text after a leading HH:MM:SS stamp and re-attaching
+        the stamp untouched. Returns (japanese_note, translated_ok).
+        """
+        if not (note or "").strip():
+            return note, True
+        try:
+            translated = self.translate_texts([note])[0]
+        except Exception as exc:
+            log.warning("Chunk %d: DeepL translation failed (%s); "
+                        "keeping the original-language note.",
+                        chunk["index"], exc)
+            return note, False
+        if (count_note_timestamps(translated)
+                == count_note_timestamps(note)
+                and not validate_note_timestamps(translated, chunk)):
+            return translated, True
+        log.warning("Chunk %d: translated note lost or broke timestamps; "
+                    "retrying line by line.", chunk["index"])
+        stamp_re = re.compile(
+            r"^(\s*(?:[-*]\s*)?(?:\**\s*)?\d{1,3}:[0-5]\d:[0-5]\d(?:\**)?)"
+            r"(.*)$")
+        lines = note.splitlines()
+        stamps = {}
+        bodies = []
+        for i, line in enumerate(lines):
+            match = stamp_re.match(line)
+            if match:
+                stamps[i] = match.group(1)
+                bodies.append(match.group(2))
+            else:
+                bodies.append(line)
+        try:
+            done = self.translate_texts(bodies)
+        except Exception as exc:
+            log.warning("Chunk %d: line-by-line DeepL translation failed "
+                        "(%s); keeping the original-language note.",
+                        chunk["index"], exc)
+            return note, False
+        result = "\n".join(
+            (stamps[i] + done[i]) if i in stamps else done[i]
+            for i in range(len(lines)))
+        if (count_note_timestamps(result) == count_note_timestamps(note)
+                and not validate_note_timestamps(result, chunk)):
+            return result, True
+        log.warning("Chunk %d: line-by-line translation still broke "
+                    "timestamps; keeping the original-language note.",
+                    chunk["index"])
+        return note, False
+
+
 class GeminiClient:
     """Thin wrapper: model + fallback, retries, file upload/delete."""
 
@@ -458,8 +661,13 @@ class GeminiClient:
                 break
         raise RuntimeError("%s failed after retries: %s" % (task, last_exc))
 
-    def analyse_chunk(self, chunk, meta):
-        """Upload one chunk, get a timestamped event list, delete the upload."""
+    def analyse_chunk(self, chunk, meta, note_lang="日本語"):
+        """Upload one chunk, get a timestamped event list, delete the upload.
+
+        note_lang is the language the note is written in. In DeepL mode
+        it is the language spoken in the audio, so the note can be
+        translated to Japanese afterwards; otherwise it is Japanese.
+        """
         log.info("Analysing chunk %d (%s-%s)...",
                  chunk["index"], chunk["start_hms"], chunk["end_hms"])
         prompt = (
@@ -479,8 +687,11 @@ class GeminiClient:
             + "音量の目安: 平均 " + str(chunk["mean_volume"]) + " dB、最大 "
             + str(chunk["max_volume"]) + " dB。"
             + "声が大きくなっている盛り上がりの場面は見逃さず拾ってください。\n"
-            + "出力は日本語の箇条書きで、起きた出来事・話題・印象的な発言を、"
-            + "タイムスタンプ付きで時系列に列挙してください。"
+            + "出力は" + note_lang + "の箇条書きで、起きた出来事・話題・"
+            + "印象的な発言を、タイムスタンプ付きで時系列に列挙して"
+            + "ください。"
+            + ("日本語に訳さないでください。"
+               if note_lang != "日本語" else "")
             + "出来事が特にない場合は、その旨を1行で書いてください。"
             + "推測で出来事を作らず、聞き取れた内容だけを書いてください。"
         )
@@ -506,6 +717,9 @@ class GeminiClient:
                     + "すべてのタイムスタンプが " + chunk["start_hms"]
                     + "〜" + chunk["end_hms"]
                     + " の範囲内に入るよう、メモ全体を書き直してください。"
+                    + ("書き直しも" + note_lang + "で行い、日本語に訳さ"
+                       "ないこと。\n\n" if note_lang != "日本語"
+                       else "\n\n")
                     + "出来事の内容は変えず、タイムスタンプだけを直すこと。\n\n"
                     + "[メモ]\n" + note
                 )
@@ -647,7 +861,13 @@ def output_filename(meta, output_dir):
 # notes/<stem>.json holds one entry per chunk, in order:
 #   {"kick_url", "title", "uploader", "duration", "chunks": [
 #     {"index", "start", "end", "start_hms", "end_hms",
-#      "status": "ok" | "skipped" | "failed", "note": str}]}
+#      "status": "ok" | "skipped" | "failed", "note": str,
+#      "note_source": str, "translated": bool}]}
+# "note" is always the Japanese text used for the outline / article.
+# In DeepL mode the chunk is first analysed in the spoken language and
+# then translated; "note_source" keeps the original text and
+# "translated" says whether the translation succeeded. A re-run reuses
+# "note" (already Japanese), so it never pays for the translation again.
 # Chunking is deterministic from the audio duration, so a chunk is
 # reusable when its index and start/end match the saved entry and the
 # saved URL is the same stream. The file is written after every chunk,
@@ -732,6 +952,15 @@ def main(argv=None):
                         help="Chunk-analysis Gemini model "
                              "(default: GEMINI_CHUNK_MODEL env or "
                              "gemini-3.5-flash-lite)")
+    parser.add_argument("--use-deepl", action="store_true",
+                        help="Translate chunk notes to Japanese with the "
+                             "DeepL API (needs DEEPL_API_KEY). Chunk notes "
+                             "are written in the spoken language first, "
+                             "then translated; outline / article stay the "
+                             "same.")
+    parser.add_argument("--source-lang", default=None,
+                        help="Spoken language of the stream for DeepL "
+                             "mode, e.g. EN (default: auto-detect)")
     parser.add_argument("--verbose", action="store_true", help="Debug logging")
     args = parser.parse_args(argv)
 
@@ -747,6 +976,9 @@ def main(argv=None):
         CHUNK_MODEL = args.chunk_model
     log.info("Models: chunk=%s, writing=%s, fallback=%s",
              CHUNK_MODEL, PRIMARY_MODEL, FALLBACK_MODEL)
+    if args.use_deepl:
+        log.info("DeepL mode: chunk notes will be translated to Japanese "
+                 "(source_lang=%s).", args.source_lang or "auto")
 
     if "kick.com" not in args.kick_url:
         log.warning("URL does not look like a Kick URL: %s", args.kick_url)
@@ -771,6 +1003,25 @@ def main(argv=None):
     except (NotImplementedError, RuntimeError, ValueError) as exc:
         log.error("%s", exc)
         return 1
+
+    deepl = None
+    note_lang = "日本語"
+    if args.use_deepl:
+        try:
+            deepl = DeepLClient(source_lang=args.source_lang)
+            deepl.usage()
+        except RuntimeError as exc:
+            log.error("%s", exc)
+            return 1
+        lang_names = {"EN": "英語", "KO": "韓国語", "ZH": "中国語",
+                      "ES": "スペイン語", "FR": "フランス語",
+                      "DE": "ドイツ語", "PT": "ポルトガル語",
+                      "RU": "ロシア語", "JA": "日本語"}
+        if args.source_lang:
+            note_lang = lang_names.get(args.source_lang.strip().upper(),
+                                       args.source_lang.strip().upper())
+        else:
+            note_lang = "配信で話されている言語"
 
     notes = []
     entries = []
@@ -819,7 +1070,13 @@ def main(argv=None):
                     save_notes(notes_file, meta, args.kick_url, entries)
                     continue
                 try:
-                    note = client.analyse_chunk(chunk, meta)
+                    note = client.analyse_chunk(chunk, meta,
+                                                note_lang=note_lang)
+                    if deepl is not None:
+                        note_ja, ok = deepl.translate_note(note, chunk)
+                        entry["note_source"] = note
+                        entry["translated"] = ok
+                        note = note_ja
                     entry["status"] = "ok"
                     entry["note"] = note
                     notes.append(
@@ -845,6 +1102,10 @@ def main(argv=None):
     except Exception as exc:
         log.error("Audio processing failed: %s", exc)
         return 1
+
+    if deepl is not None:
+        log.info("DeepL: translated %d characters this run.",
+                 deepl.chars_sent)
 
     # Two-stage writing - never a one-shot article from raw notes.
     try:
